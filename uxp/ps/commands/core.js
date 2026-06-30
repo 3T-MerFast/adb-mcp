@@ -465,17 +465,18 @@ const setActiveDocument = async (command) => {
 
     let options = command.options;
     let documentId = options.documentId;
-    let docs = listOpenDocuments();
 
-    for (let doc of docs) {
-        if (doc.id === documentId) {
-            await execute(async () => {
+    // app.documents yields real UXP Document instances. listOpenDocuments()
+    // returns plain info objects ({name,id,...}); assigning one of those to
+    // app.activeDocument throws "is of type object. Expecting type Document".
+    await execute(async () => {
+        for (let doc of app.documents) {
+            if (doc.id === documentId) {
                 app.activeDocument = doc;
-            });
-
-            return
+                return;
+            }
         }
-    }
+    });
 }
 
 const getDocuments = async (command) => {

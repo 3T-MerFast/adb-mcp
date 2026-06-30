@@ -24,6 +24,12 @@
 const { app, constants, action, imaging } = require("photoshop");
 const fs = require("uxp").storage.localFileSystem;
 
+// Cache the last-set typographic pt size per layer id.
+// This is needed because after any batchPlay SET, PS's internal format switches
+// so that batchPlay GET returns (actual_pt × ~4.83) instead of actual_pt.
+// The cache lets subsequent editTextLayer calls know the real pt to preserve.
+const _layerPtCache = new Map();
+
 const {
     setVisibleAllLayers,
     findLayer,
@@ -150,12 +156,55 @@ const scaleLayer = async (command) => {
     }
 
     await execute(async () => {
+        selectLayer(layer, true);
+
         let anchor = getAnchorPosition(options.anchorPosition);
         let interpolation = getInterpolationMethod(options.interpolationMethod);
 
         await layer.scale(options.width, options.height, anchor, {
             interpolation: interpolation,
         });
+    });
+};
+
+const setLayerLocked = async (command) => {
+    let options = command.options;
+
+    let layerId = options.layerId;
+    let layer = findLayer(layerId);
+
+    if (!layer) {
+        throw new Error(
+            `setLayerLocked : Could not find layer with ID : [${layerId}]`
+        );
+    }
+
+    await execute(async () => {
+        selectLayer(layer, true);
+
+        // applyLocking with protectAll toggles the full "lock all" state.
+        // protectAll:true makes the layer untransformable/unmovable/uneditable;
+        // false clears every lock. Used as a hard guardrail so protected
+        // layers (e.g. the dog body) cannot be scaled/moved by mistake.
+        await action.batchPlay(
+            [
+                {
+                    _obj: "applyLocking",
+                    _target: [
+                        {
+                            _ref: "layer",
+                            _enum: "ordinal",
+                            _value: "targetEnum",
+                        },
+                    ],
+                    layerLocking: {
+                        _obj: "layerLocking",
+                        protectAll: options.locked,
+                    },
+                },
+            ],
+            {}
+        );
     });
 };
 
@@ -196,6 +245,8 @@ const flipLayer = async (command) => {
     }
 
     await execute(async () => {
+        selectLayer(layer, true);
+
         await layer.flip(options.axis);
     });
 };
@@ -308,6 +359,8 @@ const translateLayer = async (command) => {
     }
 
     await execute(async () => {
+        selectLayer(layer, true);
+
         await layer.translate(options.xOffset, options.yOffset);
     });
 };
@@ -442,34 +495,87 @@ const editTextLayer = async (command) => {
     }
 
     await execute(async () => {
-        const contents = options.contents;
-        const fontSize = options.fontSize;
-        const textColor = options.textColor;
-        const fontName = options.fontName;
+        selectLayer(layer, true);
 
+        // Read current content via batchPlay
+        const getResult = await action.batchPlay([{
+            _obj: "get",
+            _target: [{_ref: "layer", _id: layerId}]
+        }], {});
 
-        console.log("contents", options.contents)
-        console.log("fontSize", options.fontSize)
-        console.log("textColor", options.textColor)
-        console.log("fontName", options.fontName)
-
-        if (contents != undefined) {
-            layer.textItem.contents = contents;
+        const textLayerDesc = getResult[0] && getResult[0].textKey;
+        if (!textLayerDesc) {
+            throw new Error(`editTextLayer : Could not get text descriptor for layerId : ${layerId}`);
         }
 
-        if (fontSize != undefined) {
-            let s = convertFontSize(fontSize);
-            layer.textItem.characterStyle.size = s;
+        const currentContent = textLayerDesc.textKey || "";
+        const newContent = (options.contents != null) ? options.contents : currentContent;
+
+        const currentStyleRanges = textLayerDesc.textStyleRange || [];
+        const firstStyle = currentStyleRanges.length > 0 ? currentStyleRanges[0].textStyle : null;
+        const newLen = newContent.length;
+
+        // Determine the actual typographic pt to use:
+        // 1. Explicit caller option (most authoritative)
+        // 2. Cache from a previous batchPlay SET (batchPlay GET becomes ×4.83 after first SET)
+        // 3. batchPlay GET value — only trustworthy for original unedited layers (GET = actual_pt)
+        let actualPt;
+        if (options.fontSize != null) {
+            actualPt = options.fontSize;
+        } else if (_layerPtCache.has(layerId)) {
+            actualPt = _layerPtCache.get(layerId);
+        } else {
+            const sizeDesc = firstStyle && firstStyle.size;
+            actualPt = (sizeDesc && sizeDesc._value != null) ? sizeDesc._value : 12;
         }
 
-        if (textColor != undefined) {
-            let c = parseColor(textColor);
-            layer.textItem.characterStyle.color = c;
+        // Font name: option → current style
+        let fontPostScriptName;
+        if (options.fontName != null) {
+            fontPostScriptName = options.fontName;
+        } else if (firstStyle && firstStyle.fontPostScriptName) {
+            fontPostScriptName = firstStyle.fontPostScriptName;
         }
 
-        if (fontName != undefined) {
-            layer.textItem.characterStyle.font = fontName;
+        // Color: option → current style
+        let color;
+        if (options.textColor != null) {
+            const existingColor = (firstStyle && firstStyle.color) || {};
+            const greenKey = "grain" in existingColor ? "grain" : "green";
+            color = {
+                _obj: "RGBColor",
+                red: options.textColor.red,
+                [greenKey]: options.textColor.green,
+                blue: options.textColor.blue
+            };
+        } else if (firstStyle && firstStyle.color) {
+            color = firstStyle.color;
         }
+
+        const minStyle = {_obj: "textStyle", size: {_unit: "pointsUnit", _value: actualPt}};
+        if (fontPostScriptName) minStyle.fontPostScriptName = fontPostScriptName;
+        if (color) minStyle.color = color;
+
+        // ALWAYS include textStyleRange — omitting it causes PS to read back the ×4.83
+        // GET value and write it as the new pt, corrupting size on every content-only edit.
+        const setDescriptor = {
+            _obj: "textLayer",
+            textKey: newContent,
+            textStyleRange: [{
+                _obj: "textStyleRange",
+                from: 0,
+                to: newLen,
+                textStyle: minStyle
+            }]
+        };
+
+        await action.batchPlay([{
+            _obj: "set",
+            _target: [{_ref: "textLayer", _enum: "ordinal", _value: "targetEnum"}],
+            to: setDescriptor
+        }], {});
+
+        _layerPtCache.set(layerId, actualPt);
     });
 }
 
@@ -687,14 +793,13 @@ const getLayers = async (command) => {
     let out = await execute(async () => {
         let result = [];
 
-        // Function to recursively process layers
-        const processLayers = (layersList) => {
+        // Async recursive layer processor — uses batchPlay for text layers to get accurate font size
+        const processLayers = async (layersList) => {
             let layersArray = [];
 
             for (let i = 0; i < layersList.length; i++) {
                 let layer = layersList[i];
-
-                let kind = layer.kind.toUpperCase()
+                let kind = layer.kind.toUpperCase();
 
                 let layerInfo = {
                     name: layer.name,
@@ -706,27 +811,59 @@ const getLayers = async (command) => {
                 };
 
                 if (kind == constants.LayerKind.TEXT.toUpperCase()) {
+                    let fontSize = 0;
+                    let fontSizeUnit = "unknown";
+                    let fontName = layer.textItem.characterStyle.font;
+                    let textContent = layer.textItem.contents;
+
+                    try {
+                        // Use batchPlay GET to read font size with explicit units (avoids broken characterStyle.size)
+                        const layerGetResult = await action.batchPlay([{
+                            _obj: "get",
+                            _target: [{_ref: "layer", _id: layer.id}]
+                        }], {});
+                        const textData = layerGetResult[0] && layerGetResult[0].textKey;
+                        if (textData) {
+                            const styleRanges = textData.textStyleRange || [];
+                            const firstStyle = styleRanges.length > 0 ? styleRanges[0].textStyle : null;
+                            const sizeDesc = firstStyle && firstStyle.size;
+                            if (sizeDesc && sizeDesc._value != null) {
+                                fontSize = sizeDesc._value;
+                                fontSizeUnit = sizeDesc._unit || "unknown";
+                            }
+                            if (textData.textKey != null) {
+                                textContent = textData.textKey;
+                            }
+                        }
+                    } catch (e) {
+                        // Fallback: characterStyle.size with conversion
+                        const rawSize = layer.textItem.characterStyle.size;
+                        fontSize = convertFromPhotoshopFontSize(rawSize);
+                    }
 
                     let _c = layer.textItem.characterStyle.color;
                     let color = {
                         red: Math.round(_c.rgb.red),
                         green: Math.round(_c.rgb.green),
                         blue: Math.round(_c.rgb.blue)
-                    }
+                    };
 
+                    const rawCharSize = layer.textItem.characterStyle.size;
                     layerInfo.textInfo = {
-                        fontSize: convertFromPhotoshopFontSize(layer.textItem.characterStyle.size),
-                        fontName: layer.textItem.characterStyle.font,
+                        fontSize: fontSize,
+                        fontSizeUnit: fontSizeUnit,
+                        rawCharSize: rawCharSize,
+                        rawCharSizePt: convertFromPhotoshopFontSize(rawCharSize),
+                        fontName: fontName,
                         fontColor: color,
-                        text: layer.textItem.contents,
+                        text: textContent,
                         isMultiLineText: layer.textItem.isParagraphText
-                    }
+                    };
                 }
 
-
-                // Check if this layer has sublayers (is a group)
+                // Recurse into sublayers
                 if (layer.layers && layer.layers.length > 0) {
-                    layerInfo.layers = processLayers(layer.layers);
+                    layerInfo.layers = await processLayers(layer.layers);
                 }
 
                 layersArray.push(layerInfo);
@@ -735,9 +872,7 @@ const getLayers = async (command) => {
             return layersArray;
         };
 
-        // Start with the top-level layers
-        result = processLayers(app.activeDocument.layers);
-
+        result = await processLayers(app.activeDocument.layers);
         return result;
     });
 
@@ -960,6 +1095,7 @@ const commandHandlers = {
     addLayerMask,
     getLayers,
     scaleLayer,
+    setLayerLocked,
     rotateLayer,
     flipLayer,
     deleteLayer,

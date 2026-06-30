@@ -81,6 +81,41 @@ def get_documents():
 
 
 @mcp.tool()
+def call_batch_play_command(commands: list):
+    """
+    Executes arbitrary Photoshop batchPlay action descriptors.
+
+    This is an escape hatch for operations not covered by a dedicated tool —
+    most importantly entering a smart object ("placedLayerEditContents", the
+    double-click "Edit Contents" equivalent) and selecting a layer/document by id.
+
+    Args:
+        commands (list): A list of batchPlay descriptor objects — the exact array
+            you would pass to action.batchPlay() in a UXP plugin.
+
+    Returns:
+        The first response descriptor from Photoshop.
+
+    Example:
+        >>> call_batch_play_command([
+        ...     {"_obj": "select",
+        ...      "_target": [{"_ref": "layer", "_id": 1849}],
+        ...      "makeVisible": False},
+        ...     {"_obj": "placedLayerEditContents"},
+        ... ])
+    """
+
+    if not commands:
+        raise ValueError("commands cannot be empty.")
+
+    command = createCommand("executeBatchPlayCommand", {
+        "commands": commands
+    })
+
+    return sendCommand(command)
+
+
+@mcp.tool()
 def create_gradient_layer_style(
     layer_id: int,
     angle: int,
@@ -450,6 +485,31 @@ def scale_layer(
         "height":height,
         "anchorPosition":anchor_position,
         "interpolationMethod":interpolation_method
+    })
+
+    return sendCommand(command)
+
+
+@mcp.tool()
+def set_layer_locked(
+    layer_id:int,
+    locked:bool
+):
+    """Locks or unlocks the layer with the specified ID (full "lock all").
+
+    A locked layer cannot be scaled, moved, transformed, or edited until it is
+    unlocked. Use this as a guardrail: lock layers that must NOT change (e.g. a
+    fixed template silhouette) before transforming a sibling layer, then unlock
+    afterwards.
+
+    Args:
+        layer_id (int): ID of the layer to lock or unlock.
+        locked (bool): True to fully lock the layer, False to clear all locks.
+    """
+
+    command = createCommand("setLayerLocked", {
+        "layerId":layer_id,
+        "locked":locked
     })
 
     return sendCommand(command)
@@ -979,14 +1039,17 @@ def edit_text_layer(
         text_color (dict): Color of the text expressed in Red, Green, Blue values between 0 and 255 in format of {"red":255, "green":255, "blue":255}. If None, color will not be changed
     """
 
-    command = createCommand("editTextLayer", {
-        "layerId":layer_id,
-        "contents":text,
-        "fontSize": font_size,
-        "fontName":postscript_font_name,
-        "textColor":text_color
-    })
+    opts = {"layerId": layer_id}
+    if text is not None:
+        opts["contents"] = text
+    if font_size is not None:
+        opts["fontSize"] = font_size
+    if postscript_font_name is not None:
+        opts["fontName"] = postscript_font_name
+    if text_color is not None:
+        opts["textColor"] = text_color
 
+    command = createCommand("editTextLayer", opts)
     return sendCommand(command)
 
 
