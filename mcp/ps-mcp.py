@@ -43,7 +43,12 @@ print(f"{mcp_name} running on stdio", file=sys.stderr)
 
 APPLICATION = "photoshop"
 PROXY_URL = 'http://localhost:3001'
-PROXY_TIMEOUT = 20
+# Some Photoshop actions (e.g. "Edit Contents" on a linked/embedded Illustrator
+# smart object) can pop a native blocking dialog that only a human can dismiss.
+# 20s never gave anyone a chance to notice and click it — every such call died
+# as a hard "Connection Timed Out" before a person could react. Long enough for
+# a human to respond, short enough to still surface a genuinely dead Photoshop.
+PROXY_TIMEOUT = 180
 
 socket_client.configure(
     app=APPLICATION, 
