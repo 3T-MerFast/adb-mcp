@@ -811,54 +811,64 @@ const getLayers = async (command) => {
                 };
 
                 if (kind == constants.LayerKind.TEXT.toUpperCase()) {
-                    let fontSize = 0;
-                    let fontSizeUnit = "unknown";
-                    let fontName = layer.textItem.characterStyle.font;
-                    let textContent = layer.textItem.contents;
-
+                    // getLayers() runs after EVERY command (see main.js), so any single
+                    // text layer with an unusual/mixed character style (color, size, ...)
+                    // must never be allowed to throw out of here and take down every other
+                    // command in the plugin. Degrade to a partial textInfo instead.
                     try {
-                        // Use batchPlay GET to read font size with explicit units (avoids broken characterStyle.size)
-                        const layerGetResult = await action.batchPlay([{
-                            _obj: "get",
-                            _target: [{_ref: "layer", _id: layer.id}]
-                        }], {});
-                        const textData = layerGetResult[0] && layerGetResult[0].textKey;
-                        if (textData) {
-                            const styleRanges = textData.textStyleRange || [];
-                            const firstStyle = styleRanges.length > 0 ? styleRanges[0].textStyle : null;
-                            const sizeDesc = firstStyle && firstStyle.size;
-                            if (sizeDesc && sizeDesc._value != null) {
-                                fontSize = sizeDesc._value;
-                                fontSizeUnit = sizeDesc._unit || "unknown";
+                        let fontSize = 0;
+                        let fontSizeUnit = "unknown";
+                        let fontName = layer.textItem.characterStyle.font;
+                        let textContent = layer.textItem.contents;
+
+                        try {
+                            // Use batchPlay GET to read font size with explicit units (avoids broken characterStyle.size)
+                            const layerGetResult = await action.batchPlay([{
+                                _obj: "get",
+                                _target: [{_ref: "layer", _id: layer.id}]
+                            }], {});
+                            const textData = layerGetResult[0] && layerGetResult[0].textKey;
+                            if (textData) {
+                                const styleRanges = textData.textStyleRange || [];
+                                const firstStyle = styleRanges.length > 0 ? styleRanges[0].textStyle : null;
+                                const sizeDesc = firstStyle && firstStyle.size;
+                                if (sizeDesc && sizeDesc._value != null) {
+                                    fontSize = sizeDesc._value;
+                                    fontSizeUnit = sizeDesc._unit || "unknown";
+                                }
+                                if (textData.textKey != null) {
+                                    textContent = textData.textKey;
+                                }
                             }
-                            if (textData.textKey != null) {
-                                textContent = textData.textKey;
-                            }
+                        } catch (e) {
+                            // Fallback: characterStyle.size with conversion
+                            const rawSize = layer.textItem.characterStyle.size;
+                            fontSize = convertFromPhotoshopFontSize(rawSize);
                         }
+
+                        // characterStyle.color is null when the run has mixed colors across
+                        // characters (Photoshop has no single uniform color to report).
+                        let _c = layer.textItem.characterStyle.color;
+                        let color = _c && _c.rgb ? {
+                            red: Math.round(_c.rgb.red),
+                            green: Math.round(_c.rgb.green),
+                            blue: Math.round(_c.rgb.blue)
+                        } : null;
+
+                        const rawCharSize = layer.textItem.characterStyle.size;
+                        layerInfo.textInfo = {
+                            fontSize: fontSize,
+                            fontSizeUnit: fontSizeUnit,
+                            rawCharSize: rawCharSize,
+                            rawCharSizePt: convertFromPhotoshopFontSize(rawCharSize),
+                            fontName: fontName,
+                            fontColor: color,
+                            text: textContent,
+                            isMultiLineText: layer.textItem.isParagraphText
+                        };
                     } catch (e) {
-                        // Fallback: characterStyle.size with conversion
-                        const rawSize = layer.textItem.characterStyle.size;
-                        fontSize = convertFromPhotoshopFontSize(rawSize);
+                        layerInfo.textInfo = { text: layer.name, mixedStyle: true };
                     }
-
-                    let _c = layer.textItem.characterStyle.color;
-                    let color = {
-                        red: Math.round(_c.rgb.red),
-                        green: Math.round(_c.rgb.green),
-                        blue: Math.round(_c.rgb.blue)
-                    };
-
-                    const rawCharSize = layer.textItem.characterStyle.size;
-                    layerInfo.textInfo = {
-                        fontSize: fontSize,
-                        fontSizeUnit: fontSizeUnit,
-                        rawCharSize: rawCharSize,
-                        rawCharSizePt: convertFromPhotoshopFontSize(rawCharSize),
-                        fontName: fontName,
-                        fontColor: color,
-                        text: textContent,
-                        isMultiLineText: layer.textItem.isParagraphText
-                    };
                 }
 
                 // Recurse into sublayers
